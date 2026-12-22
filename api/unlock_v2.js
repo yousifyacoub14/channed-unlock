@@ -13,6 +13,10 @@ const B32 = "0123456789ABCDEFGHJKMNPQRSTVWXYZ";
 const ORIGINS = [
   "https://yousifyacoub14.github.io",
   "http://localhost:8080",
+  /* the keygen, opened as a file on the phone: a file:// page sends Origin: null.
+     Without it the keygen could still mint codes but could not register them,
+     and the buyer would have to type his device code as well. */
+  "null"
 ];
 
 const MOD = String.raw`window.__ceSave=function(){if(!S.db||!S.base)return;if(S.baseErrors&&S.baseErrors.length){showSaveMsg("err",t("saveBlocked"),S.baseErrors);return;}var res=S.ops.length?CORE.replay(S.base.buf,S.ops):{ok:true,bytes:S.base.buf,warnings:[]};if(!res.ok){showSaveMsg("err",t("saveBlocked"),res.errors);return;}var name=cleanName($("outName")?$("outName").value:"");if($("outName"))$("outName").value=name;var blob=new Blob([res.bytes],{type:"application/octet-stream"});var url=URL.createObjectURL(blob);var a=document.createElement("a");a.href=url;a.download=name;a.rel="noopener";document.body.appendChild(a);a.click();a.remove();setTimeout(function(){URL.revokeObjectURL(url)},5000);S.merged=false;renderBar();showSaveMsg("ok",t("saveOk",{n:res.bytes.length}),res.warnings||[]);toast(t("toastSaved",{name:name,size:Math.round(res.bytes.length/1024)}));hideUndo();};`;
@@ -119,6 +123,31 @@ async function delKey(key) {
   }
 }
 
+/* Rate limit for the verify path only. A buyer retyping a code makes a few
+   calls and the keygen makes one per code, so 60 calls per 10 minutes from one
+   IP cannot touch a real person; a script guessing codes hits it at once.
+   Redis down or slow means the limiter steps aside, never a buyer. */
+async function rateHit(bucket, limit, windowSec) {
+  const c = redis();
+  if (!c) return true;
+  const key = "ce:rl:" + bucket;
+  try {
+    const n = await withTimeout(c.incr(key), 1500);
+    if (n === null) return true;
+    if (n === 1) await withTimeout(c.expire(key, windowSec), 1500);
+    return n <= limit;
+  } catch (e) {
+    return true;
+  }
+}
+
+function clientIp(req) {
+  const xf = String((req.headers && req.headers["x-forwarded-for"]) || "");
+  const first = xf.split(",")[0].trim();
+  if (first) return first;
+  return String((req.socket && req.socket.remoteAddress) || "unknown");
+}
+
 function cors(req, res) {
   const o = req.headers.origin || "";
   res.setHeader("Access-Control-Allow-Origin", ORIGINS.includes(o) ? o : ORIGINS[0]);
@@ -158,6 +187,9 @@ module.exports = async (req, res) => {
     }
 
     // unlock / check
+    if (!(await rateHit("u:" + clientIp(req), 60, 600))) {
+      return res.status(429).json({ status: "busy", error: "rate_limited" });
+    }
     if (code.length !== 12) return res.status(200).json({ status: "invalid" });
     if (!bid) return res.status(200).json({ status: "invalid" });
 
